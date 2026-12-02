@@ -63,11 +63,33 @@ _ROLE_SPLIT = re.compile(r"[,\s]+")
 try:
     import jwt as _jwt_module
     from jwt import PyJWKClient
+    _REAL_PYJWK_CLIENT = PyJWKClient
     _JWT_AVAILABLE = True
 except ImportError:  # pragma: no cover
     _jwt_module = None  # type: ignore[assignment]
     PyJWKClient = None  # type: ignore[assignment,misc]
+    _REAL_PYJWK_CLIENT = None  # type: ignore[assignment,misc]
     _JWT_AVAILABLE = False
+
+# Classical JWK key types understood by PyJWT>=2.8. Unknown / future PQ key
+# types such as RFC 9881 `kty: "AKP"` (ML-DSA-65) are filtered out before
+# PyJWKSet parsing so older PyJWT 2.8.x callers never crash on mixed JWKS sets.
+_PYJWT_SUPPORTED_KTYS = frozenset({"RSA", "EC", "OKP", "oct"})
+
+
+def _filter_jwks_payload(data: Any) -> Any:
+    """Drop unsupported/future JWK key types (e.g. `kty: "AKP"` for ML-DSA-65)
+    from a JWKS payload before PyJWKSet deserializes it."""
+    if isinstance(data, dict) and isinstance(data.get("keys"), list):
+        return {
+            **data,
+            "keys": [
+                entry
+                for entry in data["keys"]
+                if isinstance(entry, dict) and entry.get("kty") in _PYJWT_SUPPORTED_KTYS
+            ],
+        }
+    return data
 
 
 @dataclass
@@ -242,7 +264,15 @@ class Verifier:
 
         self._jwt = _jwt_module
         # PyJWKClient is module-level so tests can patch buttrbase.verify.PyJWKClient
-        self._jwks_client: Any = PyJWKClient(jwks_url, cache_keys=True)
+        jwks_client: Any = PyJWKClient(jwks_url, cache_keys=True)
+        if _REAL_PYJWK_CLIENT is not None and isinstance(jwks_client, _REAL_PYJWK_CLIENT):
+            raw_fetch = jwks_client.fetch_data
+
+            def _safe_fetch_data() -> Any:
+                return _filter_jwks_payload(raw_fetch())
+
+            jwks_client.fetch_data = _safe_fetch_data
+        self._jwks_client = jwks_client
         self._issuer = issuer
         self._audience = audience
 

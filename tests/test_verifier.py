@@ -440,3 +440,91 @@ class TestVerifierEndToEnd:
         assert "org_admin" in principal.roles
         assert "leadership" in principal.roles
         assert principal.email == "admin@corp.com"
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — mixed classical RS256 + post-quantum AKP (ML-DSA-65) JWKS
+# ---------------------------------------------------------------------------
+
+
+class TestMixedPqJwksCompatibility:
+    """Ensure Verifier gracefully ignores `kty: "AKP"` (ML-DSA-65) and other
+    future PQ JWK entries in `/.well-known/jwks.json` without breaking RS256
+    verification."""
+
+    def test_filter_jwks_payload_drops_akp_and_preserves_rsa(self):
+        from buttrbase.verify import _filter_jwks_payload
+
+        rsa_entry = {"kty": "RSA", "kid": "rsa-1", "use": "sig", "alg": "RS256"}
+        akp_entry = {
+            "kty": "AKP",
+            "kid": "pq-1",
+            "use": "sig",
+            "alg": "ML-DSA-65",
+            "pub": "A" * 2603,
+        }
+        future_entry = {"kty": "FUTURE_PQ", "kid": "future-1"}
+        filtered = _filter_jwks_payload(
+            {"keys": [akp_entry, rsa_entry, future_entry]}
+        )
+        assert filtered["keys"] == [rsa_entry]
+
+    @pytest.mark.parametrize("akp_first", [False, True])
+    def test_verifier_accepts_rs256_from_live_mixed_rs256_and_akp_jwks(self, akp_first):
+        import http.server
+        import json
+        import threading
+
+        private_key, public_key = _generate_rsa_keypair()
+        rsa_jwk = _make_jwk_dict(public_key, kid="rsa-live-1")
+        akp_jwk = {
+            "kty": "AKP",
+            "use": "sig",
+            "alg": "ML-DSA-65",
+            "kid": "mldsa65-live-1",
+            "pub": "A" * 2603,
+        }
+        keys = [akp_jwk, rsa_jwk] if akp_first else [rsa_jwk, akp_jwk]
+        payload_bytes = json.dumps({"keys": keys}).encode("utf-8")
+
+        class _JwksHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload_bytes)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _JwksHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            token = _sign_token(
+                private_key,
+                kid="rsa-live-1",
+                roles="owner",
+                email="mixed@example.com",
+            )
+            verifier = Verifier(
+                jwks_url=f"http://127.0.0.1:{port}/.well-known/jwks.json",
+                issuer="https://auth.buttrbase.com",
+            )
+            claims = verifier.verify_token(token)
+            assert claims.data is not None
+            assert claims.data.email == "mixed@example.com"
+
+            # Verify an ML-DSA-65 token is cleanly rejected by the RS256 verifier
+            pq_hdr = base64.urlsafe_b64encode(
+                json.dumps({"alg": "ML-DSA-65", "kid": "mldsa65-live-1"}).encode()
+            ).rstrip(b"=").decode()
+            pq_body = base64.urlsafe_b64encode(
+                json.dumps({"sub": "u1", "org": "o1", "iss": "https://auth.buttrbase.com", "exp": 9999999999}).encode()
+            ).rstrip(b"=").decode()
+            with pytest.raises(VerifierError):
+                verifier.verify_token(f"{pq_hdr}.{pq_body}.fakesig")
+        finally:
+            server.shutdown()
+            server.server_close()
